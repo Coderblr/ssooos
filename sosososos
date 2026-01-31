@@ -1,0 +1,192 @@
+from fastapi import FastAPI, Request, Depends, HTTPException
+from fastapi.responses import RedirectResponse, JSONResponse
+from fastapi.security import OAuth2PasswordBearer
+from authlib.integrations.starlette_client import OAuth
+from jose import jwt, JWTError
+from datetime import datetime, timedelta
+import uuid
+
+# ========================
+# CONFIG (MOVE TO ENV IN PROD)
+# ========================
+
+SBI_AUTHORIZE_URL = "https://sso.sbi.in/oauth2/authorize"
+SBI_TOKEN_URL = "https://sso.sbi.in/oauth2/token"
+SBI_USERINFO_URL = "https://sso.sbi.in/oauth2/userinfo"
+
+SBI_CLIENT_ID = "SBI_CLIENT_ID"
+SBI_CLIENT_SECRET = "SBI_CLIENT_SECRET"
+
+BACKEND_CALLBACK_URL = "https://api.testdata.sbi.in/auth/callback"
+FRONTEND_DASHBOARD_URL = "https://testdata.sbi.in/dashboard"
+
+APP_JWT_SECRET = "CHANGE_THIS_SECRET"
+APP_JWT_ALGO = "HS256"
+APP_TOKEN_EXP_MINUTES = 30
+
+# ========================
+# APP INIT
+# ========================
+
+app = FastAPI(title="Test Data Platform - SBI SSO")
+
+oauth = OAuth()
+
+oauth.register(
+    name="sbi",
+    client_id=SBI_CLIENT_ID,
+    client_secret=SBI_CLIENT_SECRET,
+    authorize_url=SBI_AUTHORIZE_URL,
+    access_token_url=SBI_TOKEN_URL,
+    userinfo_endpoint=SBI_USERINFO_URL,
+    client_kwargs={
+        "scope": "openid profile email employee_id role"
+    }
+)
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+
+# ========================
+# MOCK DB (REPLACE WITH REAL DB)
+# ========================
+
+USERS_DB = {}
+
+# ========================
+# UTIL FUNCTIONS
+# ========================
+
+def map_role(sbi_roles):
+    if not sbi_roles:
+        return "read_only"
+    if "LEAD" in sbi_roles:
+        return "admin"
+    if "TESTER" in sbi_roles:
+        return "tester"
+    return "read_only"
+
+
+def get_or_create_user(email, employee_id, roles):
+    if email in USERS_DB:
+        return USERS_DB[email]
+
+    user = {
+        "id": str(uuid.uuid4()),
+        "email": email,
+        "employee_id": employee_id,
+        "role": map_role(roles)
+    }
+    USERS_DB[email] = user
+    return user
+
+
+def create_app_jwt(user):
+    payload = {
+        "sub": user["id"],
+        "email": user["email"],
+        "role": user["role"],
+        "exp": datetime.utcnow() + timedelta(minutes=APP_TOKEN_EXP_MINUTES),
+        "iat": datetime.utcnow()
+    }
+    return jwt.encode(payload, APP_JWT_SECRET, algorithm=APP_JWT_ALGO)
+
+
+def get_current_user(token: str = Depends(oauth2_scheme)):
+    try:
+        payload = jwt.decode(token, APP_JWT_SECRET, algorithms=[APP_JWT_ALGO])
+        return payload
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+# ========================
+# AUTH ROUTES
+# ========================
+
+@app.get("/auth/login")
+async def login(request: Request):
+    """
+    Redirect user to SBI OAuth login page
+    """
+    return await oauth.sbi.authorize_redirect(
+        request,
+        BACKEND_CALLBACK_URL
+    )
+
+
+@app.get("/auth/callback")
+async def auth_callback(request: Request):
+    """
+    SBI redirects back here after login
+    """
+    token = await oauth.sbi.authorize_access_token(request)
+
+    user_info = await oauth.sbi.userinfo(token=token)
+
+    email = user_info.get("email")
+    employee_id = user_info.get("employee_id")
+    roles = user_info.get("role", [])
+
+    if not email or not employee_id:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Invalid user info from SBI"}
+        )
+
+    user = get_or_create_user(
+        email=email,
+        employee_id=employee_id,
+        roles=roles
+    )
+
+    app_token = create_app_jwt(user)
+
+    return RedirectResponse(
+        url=f"{FRONTEND_DASHBOARD_URL}?token={app_token}"
+    )
+
+
+@app.get("/auth/logout")
+def logout():
+    """
+    Logout from SBI and redirect to frontend
+    """
+    return RedirectResponse(
+        "https://sso.sbi.in/oauth2/logout"
+    )
+
+# ========================
+# PROTECTED API EXAMPLES
+# ========================
+
+@app.get("/me")
+def me(user=Depends(get_current_user)):
+    return {
+        "user_id": user["sub"],
+        "email": user["email"],
+        "role": user["role"]
+    }
+
+
+@app.get("/admin/test-data")
+def admin_only(user=Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Access denied")
+    return {"message": "Admin test data access granted"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "OK"}
+
+
+
+
+
+
+
+uvicorn main:app --reload --port 8000
+
+
+
+
+http://localhost:8000/auth/login
